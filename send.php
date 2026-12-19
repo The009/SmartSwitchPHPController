@@ -1,6 +1,6 @@
 <?php
 /*
-*   SmartSwitchPHPController Copyright (C) 2018 The009
+*   SmartSwitchPHPController Copyright (C) 2018-2026 Mind Crippling Entertainment LLC
 *
 *   This program is free software: you can redistribute it and/or modify
 *   it under the terms of the GNU General Public License as published by
@@ -15,205 +15,265 @@
 *   You should have received a copy of the GNU General Public License
 *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 *
-*   Please send queries to the009@gmail.com
+*   Please send queries to contact@mce.llc
 */
 
-//Single Option: Enable Debug Ouput (Works better in CLI mode))
-define('debug', false);
+declare(strict_types=1);
 
-//Define The Version Number For the project due to everything requireing send.php
-define('versionNumber', "1.1.2.6");
+require_once __DIR__ . '/src/bootstrap.php';
 
-//No Further Options
-$csv = array();
-$devicesDisplayed = false;
-$group = "";
-if(getenv('SERVER_ADDR') == null){
-  if($argv[1] == "group"){
-    $group = $argv[2];
-    $action = $argv[3];
-    $ip = "";
-    $port = "";
-    $deviceType = "";
-    $dimmerValue = "";
-  }
-  else{
-    $ip = $argv[1];
-    $port = $argv[2];
-    $action = $argv[3];
-    $deviceType = $argv[4];
-    if($action == "dimmerAdjust"){
-      $dimmerValue = $argv[5];
-      $rawCommand = "";
-    }else if(count($argv) == 6){
-        $rawCommand = $argv[5];
-        $dimmerValue = "";
-    }else{
-      $rawCommand = "";
-      $dimmerValue = "";
+use SmartSwitch\Auth;
+use SmartSwitch\Device;
+use SmartSwitch\DeviceClient;
+use SmartSwitch\DeviceService;
+use SmartSwitch\Storage\Config;
+use SmartSwitch\Storage\DeviceRepository;
+use SmartSwitch\Storage\JsonStore;
+use SmartSwitch\TpLink\Command\CommandCatalog;
+use SmartSwitch\TpLink\Protocol;
+use SmartSwitch\TpLink\TpLinkException;
+use SmartSwitch\TpLink\Transport;
+
+use const SmartSwitch\APP_ROOT;
+use const SmartSwitch\VERSION;
+
+$store = new JsonStore(\SmartSwitch\dataDir());
+$config = new Config($store);
+$repo = new DeviceRepository($store, APP_ROOT . '/devices.csv');
+$catalog = new CommandCatalog();
+$transport = new Transport($config->timeout());
+$service = new DeviceService($transport, $catalog);
+
+// ── Web fallback (legacy GET compatibility) ─────────────────────────────────
+if (PHP_SAPI !== 'cli') {
+    header('Content-Type: application/json; charset=utf-8');
+    $auth = new Auth($config);
+    if (!$auth->isAuthenticated()) {
+        http_response_code(401);
+        echo json_encode(['ok' => false, 'error' => 'Authentication required. Use api.php for authenticated requests.']);
+        exit;
     }
-  }
-}
-else{
-  $ip = isset($_GET['ip']) ? $_GET['ip'] : '';
-  $port = isset($_GET['port']) ? $_GET['port'] : '';
-  $action = isset($_GET['action']) ? $_GET['action'] : '';
-  $deviceType = isset($_GET['deviceType']) ? $_GET['deviceType'] : '';
-  $group = isset($_GET['group']) ? $_GET['group'] : '';
-  $rawCommand = isset($_GET['rawCommand']) ? $_GET['rawCommand'] : '';
-  $dimmerValue = isset($_GET['dimmerValue']) ? $_GET['dimmerValue'] : '';
-}
 
-if(debug){
-  echo("IP: " . $ip ."\n");
-  echo("Port: " . $port . "\n");
-  echo("Action: " . $action . "\n");
-  echo("DevTyp: " . $deviceType . "\n" );
-  if($dimmerValue)echo("Dimmer Value: " . $dimmerValue . "\n");
-}
+    try {
+        $group = trim((string) ($_GET['group'] ?? ''));
+        $action = trim((string) ($_GET['action'] ?? ''));
 
-if($group != "" && $action != ""){
-if(debug)echo("Sending Group: " . $group . "\n Action: " . $action . "\n");
-if($group)if(preg_match("/^[a-zA-Z0-9 \s]+$/", $group) == 1){} else { die("$group is not a valid Group"); }
-if($action)if(preg_match("/^[a-zA-Z]+$/", $action) == 1){} else { die("$action is not a valid action"); }
+        if ($group !== '' && $action !== '') {
+            $on = match (strtolower($action)) {
+                'on' => true,
+                'off' => false,
+                default => throw new \InvalidArgumentException("Unsupported group action '{$action}'. Use on or off."),
+            };
+            $results = $service->setPowerMany($repo->inGroup($group), $on);
+            echo json_encode(['ok' => true, 'results' => $results], JSON_UNESCAPED_SLASHES);
+            exit;
+        }
 
-groupSend($action, $group);
-}
-else{
-  if($ip)if(filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_RES_RANGE)){} else { die("".$ip." is not a valid IP address");}
-  if($port)if(($port >= 1) && ($port <= 65535)){} else { die("$port is not a valid port");}
-  if($action)if(preg_match("/^[a-zA-Z]+$/", $action) == 1){} else { die("$action is not a valid action"); }
-  if($deviceType)if(preg_match("/^[a-zA-Z0-9]+$/", $deviceType) == 1){} else { die("$deviceType is not a valid DeviceType"); }
-  if($action == "raw"){if(json_decode($rawCommand) != null ){} else { die("Your Raw Command dose not appear to be valid JSON!");}}
-  if($dimmerValue)if(!is_numeric($dimmerValue)) die("Dimmer Value dose not appear to be numeric.");
+        $ip = trim((string) ($_GET['ip'] ?? ''));
+        $port = (int) ($_GET['port'] ?? Protocol::DEFAULT_PORT);
+        $model = trim((string) ($_GET['deviceType'] ?? ''));
+        $dimmerValue = isset($_GET['dimmerValue']) ? (int) $_GET['dimmerValue'] : null;
+        $rawCommand = (string) ($_GET['rawCommand'] ?? '');
 
-  if( $ip && $port && $action && $deviceType != ""){
-    send($action, $deviceType, $ip, $port, $rawCommand, $dimmerValue);
-  }
-}
+        if ($ip === '' || $action === '') {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Missing ip or action. Prefer api.php for web integrations.']);
+            exit;
+        }
 
-function groupSend($action, $group){
-  foreach(getDevices() as $i => $item){
-    if($item["group"] == $group){
-      if(debug)echo("Found Group '" . $group . "'\n");
-        send($action, $item["deviceType"], $item["deviceIP"], $item["devicePort"], "");
-      }
-    if($group == "all"){
-      if(debug)echo("Found Group '" . $group . "'\n");
-        send($action, $item["deviceType"], $item["deviceIP"], $item["devicePort"], "");
-      }
-      else{
-        if(debug)echo("Group '". $item["group"] . "' Is not a match for Group '" . $group . "'\n");
-      }
-  }
-}
-
-function getDevices(){
-	if(file_exists("devices.csv")){
-    $csv = array_map('str_getcsv', file("devices.csv"));
-    array_walk($csv, function(&$a) use ($csv){
-      $a = array_combine($csv[0], $a);
-	  });
-    array_shift($csv);
-	}
-	else{
-	   die("No Confing CSV Found");
-	}
-    return $csv;
-}
-
-function send($command , $plugType, $ip, $port, $rawCommand = NULL, $dimmerValue = NULL)
-{
-  switch(strtolower($command)) {
-    case "on": $payload = '{"system":{"set_relay_state":{"state":1}}}';
-    break;
-    case "off": $payload = '{"system":{"set_relay_state":{"state":0}}}';
-    break;
-    case "sysinfo": $payload = '{"system":{"get_sysinfo":null}}';
-    break;
-    case "ledoff": $payload = '{"system":{"set_led_off":{"off":1}}}';
-    break;
-    case "ledon": $payload = '{"system":{"set_led_off":{"off":0}}}';
-    break;
-    case "dimmeradjust": $payload = '{"smartlife.iot.dimmer":{"set_brightness":{"brightness":'. $dimmerValue . '}}}';
-    break;
-    case "raw": $payload = $rawCommand;
-    break;
-    case "" : die("No Command");
-    break;
-    default:
-    die("Action error");
-    break;
-  }
-  if(debug){echo("Un-Encoded Payload: " . $payload . "\n");}
-
-  if($plugType == "HS105" || $plugType == "HS220" ){
-    if(debug){echo("Using HS105/HS220 Encryption \n");}
-      $key = 171;
-		  $message = "\0\0\0" . chr(strlen($payload));
-		  foreach (str_split($payload) as $cnt1) {
-        $a = $key ^ ord($cnt1);
-        $key = $a;
-        $message .= chr($a);
-		  }
-  }
-	else{
-    if(debug){echo("Using HS100/HS110 Encryption \n");}
-    $key = 171;
-    $message = "\0\0\0\0";
-		foreach (str_split($payload) as $cnt1) {
-      $a = $key ^ ord($cnt1);
-      $key = $a;
-      $message .= chr($a);
+        $device = Device::fromArray(['name' => $ip, 'host' => $ip, 'port' => $port, 'model' => $model]);
+        $result = runLegacyAction($service->client($device), $action, $rawCommand, $dimmerValue);
+        echo json_encode(['ok' => true, 'result' => $result], JSON_UNESCAPED_SLASHES);
+    } catch (\Throwable $e) {
+        http_response_code($e instanceof TpLinkException ? 502 : 400);
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
     }
-  }
-
-  if(debug && $rawCommand != ""){ 	echo("rawCommand: " . $rawCommand . "\n"); }
-	if(debug){ 	echo("rawSentData: " . $message . "\n"); }
-
-  if (!($sock = socket_create(AF_INET, SOCK_STREAM, 0))) {
-    $errorCode = socket_last_error();
-    $errMsg = socket_strerror($errorCode);
-    die("Couldn't create socket: [{$errorCode}] {$errMsg} \n");
-  }
-
-	if (!socket_connect($sock, $ip, $port)) {
-    $errorCode = socket_last_error();
-    $errMsg = socket_strerror($errorCode);
-    die("Could not connect: [{$errorCode}] {$errMsg} \n");
-  }
-
-  if (!socket_send($sock, $message, strlen($message), 0)) {
-    $errorCode = socket_last_error();
-    $errMsg = socket_strerror($errorCode);
-    die("Could not send data: [{$errorCode}] {$errMsg} \n");
-  }
-
-  $buff = 'Buffer STRING';
-
-  if (false !== ($bytes = socket_recv($sock, $buff, 1024, 0))) {
-    if(debug){echo "Read {$bytes} bytes of socket_recv(). \n";}
-  }
-  else{
-    if(debug){echo "socket_recv() error; Reason: " . socket_strerror(socket_last_error($socket)) . "\n";}
-  }
-
-  if(debug){echo "Closing Socket \n";}
-  socket_close($sock);
-
-  if(debug || ($rawCommand != "")){echo(json_decode(json_encode(decode($buff))) ."\n" );}
+    exit;
 }
 
-function decode($encodedMsg)
+// ── CLI mode ────────────────────────────────────────────────────────────────
+$args = array_slice($argv, 1);
+
+if ($args === [] || in_array($args[0], ['-h', '--help', 'help'], true)) {
+    printHelp();
+    exit(0);
+}
+
+try {
+    $cmd = strtolower($args[0]);
+
+    switch ($cmd) {
+        case 'list':
+            $devices = $repo->all();
+            if ($devices === []) {
+                echo "No devices configured.\n";
+                exit(0);
+            }
+            foreach ($devices as $d) {
+                $outlet = $d->outlet !== null ? " [outlet #{$d->outlet}]" : '';
+                $group = $d->group !== '' ? " ({$d->group})" : '';
+                echo sprintf("%-24s %s:%d  %-8s%s%s\n", $d->name, $d->host, $d->port, $d->model ?: '-', $outlet, $group);
+            }
+            exit(0);
+
+        case 'commands':
+            foreach ($catalog->all() as $def) {
+                $flag = $def->dangerous ? ' [DANGEROUS]' : '';
+                echo sprintf("%-34s %-22s %s%s\n", $def->key, $def->category->label(), $def->label, $flag);
+            }
+            exit(0);
+
+        case 'discover':
+            $broadcast = $args[1] ?? $config->broadcastAddress();
+            fwrite(STDERR, "Scanning {$broadcast}...\n");
+            $found = $service->discover($broadcast, $config->discoverWait(), $repo->all());
+            echo json_encode($found, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            exit(0);
+
+        case 'status':
+            $target = $args[1] ?? 'all';
+            $devices = $target === 'all' ? $repo->all() : array_values(array_filter(
+                $repo->all(),
+                static fn (Device $d): bool => strcasecmp($d->name, $target) === 0 || $d->host === $target || strcasecmp($d->group, $target) === 0,
+            ));
+            if ($devices === []) {
+                fwrite(STDERR, "No matching devices found for '{$target}'.\n");
+                exit(1);
+            }
+            $states = $service->states($devices, true);
+            foreach ($devices as $d) {
+                $s = $states[$d->id];
+                $status = !$s['online'] ? 'OFFLINE' : ($s['on'] ? 'ON' : 'OFF');
+                $extra = isset($s['energy']['power']) ? sprintf('  %.1fW', $s['energy']['power']) : '';
+                echo sprintf("%-24s %-8s %s%s\n", $d->name, $status, $d->host, $extra);
+            }
+            exit(0);
+
+        case 'group':
+            if (count($args) < 3) {
+                throw new \InvalidArgumentException('Usage: php send.php group "<groupName|all>" <on|off>');
+            }
+            $on = match (strtolower($args[2])) {
+                'on' => true,
+                'off' => false,
+                default => throw new \InvalidArgumentException("Group action must be 'on' or 'off'."),
+            };
+            $targets = $repo->inGroup($args[1]);
+            if ($targets === []) {
+                throw new \RuntimeException("No devices found in group '{$args[1]}'.");
+            }
+            $results = $service->setPowerMany($targets, $on);
+            echo json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            exit(0);
+
+        case 'call':
+            if (count($args) < 3) {
+                throw new \InvalidArgumentException('Usage: php send.php call <ip|deviceName> <commandKey> [jsonParams] [--port=9999] [--child=ID]');
+            }
+            $target = $args[1];
+            $commandKey = $args[2];
+            $paramsJson = '{}';
+            $port = Protocol::DEFAULT_PORT;
+            $childId = null;
+
+            foreach (array_slice($args, 3) as $extra) {
+                if (str_starts_with($extra, '--port=')) {
+                    $port = (int) substr($extra, 7);
+                } elseif (str_starts_with($extra, '--child=')) {
+                    $childId = substr($extra, 8);
+                } else {
+                    $paramsJson = $extra;
+                }
+            }
+
+            $device = findCliDevice($repo, $target, $port);
+            $params = json_decode($paramsJson, true, 64, JSON_THROW_ON_ERROR);
+            if (!is_array($params)) {
+                throw new \InvalidArgumentException('Parameters must be a JSON object.');
+            }
+            $result = $service->client($device)->call($commandKey, $params, $childId);
+            echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            exit(0);
+
+        default:
+            // Legacy positional CLI: php send.php <ip> <port> <action> <model> [value]
+            if (count($args) < 3) {
+                printHelp();
+                exit(1);
+            }
+            $ip = $args[0];
+            $port = (int) $args[1];
+            $action = $args[2];
+            $model = $args[3] ?? '';
+            $extra = $args[4] ?? '';
+
+            $device = Device::fromArray(['name' => $ip, 'host' => $ip, 'port' => $port, 'model' => $model]);
+            $dimmer = strtolower($action) === 'dimmeradjust' ? (int) $extra : null;
+            $raw = strtolower($action) === 'raw' ? $extra : '';
+            $result = runLegacyAction($service->client($device), $action, $raw, $dimmer);
+            echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            exit(0);
+    }
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'Error: ' . $e->getMessage() . "\n");
+    exit(1);
+}
+
+/** @return array<string, mixed> */
+function runLegacyAction(DeviceClient $client, string $action, string $rawCommand = '', ?int $dimmerValue = null): array
 {
-  $encodedMsg = substr($encodedMsg, 4);
-  $key = 171;
-  $message = "";
-	foreach (str_split($encodedMsg) as $cnt2) {
-    $a = $key ^ ord($cnt2);
-    $key = ord($cnt2);
-    $message .= chr($a);
-  }
-  return $message;
+    return match (strtolower($action)) {
+        'on' => (static function () use ($client): array {
+            $client->setPower(true);
+            return ['err_code' => 0];
+        })(),
+        'off' => (static function () use ($client): array {
+            $client->setPower(false);
+            return ['err_code' => 0];
+        })(),
+        'sysinfo' => $client->sysinfo(true),
+        'ledoff' => $client->call('system.set_led_off', ['off' => 1]),
+        'ledon' => $client->call('system.set_led_off', ['off' => 0]),
+        'dimmeradjust' => (static function () use ($client, $dimmerValue): array {
+            if ($dimmerValue === null) {
+                throw new \InvalidArgumentException('Dimmer value (1-100) is required.');
+            }
+            $client->setBrightness($dimmerValue);
+            return ['err_code' => 0];
+        })(),
+        'raw' => $client->raw($rawCommand),
+        default => throw new \InvalidArgumentException("Unknown action '{$action}'. Run 'php send.php commands' to see all supported commands."),
+    };
 }
-?>
+
+function findCliDevice(DeviceRepository $repo, string $target, int $port): Device
+{
+    foreach ($repo->all() as $d) {
+        if (strcasecmp($d->name, $target) === 0 || $d->id === $target || $d->host === $target) {
+            return $d;
+        }
+    }
+    return Device::fromArray(['name' => $target, 'host' => $target, 'port' => $port]);
+}
+
+function printHelp(): void
+{
+    $v = VERSION;
+    echo <<<HELP
+SmartSwitchPHPController CLI v{$v}
+
+Modern commands:
+  php send.php list
+  php send.php status [deviceName|group|all]
+  php send.php discover [broadcastIP]
+  php send.php commands
+  php send.php group "<groupName|all>" <on|off>
+  php send.php call <ip|deviceName> <commandKey> ['{"param":value}'] [--port=9999] [--child=ID]
+
+Legacy commands (backward compatible):
+  php send.php <ip> <port> <on|off|sysinfo|ledoff|ledon> [model]
+  php send.php <ip> <port> dimmerAdjust HS220 <1-100>
+  php send.php <ip> <port> raw <model> '{"system":{"get_sysinfo":{}}}'
+
+HELP;
+}
